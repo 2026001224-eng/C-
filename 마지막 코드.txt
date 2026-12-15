@@ -1,0 +1,158 @@
+#include <ESP8266WiFi.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include <DHT.h>
+#include <time.h>
+
+const char* ssid = "403CLASS";
+const char* password = "403CLASS";
+
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+DHT dht(D5, DHT11);
+
+const int buzzer = D6;
+
+int ah = -1, am = -1;          // 알람 시각 (-1이면 미설정)
+bool alarmPlayed = false;      // 이번 분에 이미 울렸는지
+bool ringing = false;          // 현재 울리는 중인지
+unsigned long ringStart = 0;
+const unsigned long RING_MAX = 60000;  // 최대 60초
+
+float temp = NAN, hum = NAN;
+unsigned long lastDht = 0;
+int lastSec = -1;
+
+void buzzOn()  { digitalWrite(buzzer, HIGH); }
+void buzzOff() { digitalWrite(buzzer, LOW); }
+
+void setup() {
+  Serial.begin(115200);
+  Serial.setTimeout(100);
+
+  pinMode(buzzer, OUTPUT);
+  buzzOff();
+
+  Wire.begin(D2, D1);
+  lcd.init();
+  lcd.backlight();
+
+  dht.begin();
+
+  lcd.setCursor(0, 0);
+  lcd.print("Connecting WiFi");
+  WiFi.begin(ssid, password);
+
+  unsigned long start = millis();
+  while (WiFi.status() != WL_CONNECTED) {
+    if (millis() - start > 20000) {   // 20초 타임아웃
+      lcd.clear();
+      lcd.print("WiFi failed");
+      Serial.println("WiFi failed, restarting...");
+      delay(2000);
+      ESP.restart();
+    }
+    delay(500);
+    Serial.println("Connecting WiFi...");
+  }
+  Serial.println("WiFi Connected");
+
+  configTime(9 * 3600, 0, "pool.ntp.org", "time.google.com");
+
+  lcd.clear();
+  lcd.print("Syncing time...");
+  while (time(nullptr) < 1000000000) {
+    delay(200);
+  }
+  lcd.clear();
+}
+
+void handleSerial() {
+  if (!Serial.available()) return;
+
+  String cmd = Serial.readStringUntil('\n');
+  cmd.trim();
+  cmd.toUpperCase();
+
+  int a, b;
+  if (sscanf(cmd.c_str(), "ALARM %d:%d", &a, &b) == 2) {
+    if (a >= 0 && a < 24 && b >= 0 && b < 60) {
+      ah = a; am = b;
+      alarmPlayed = false;
+      Serial.printf("Alarm Set %02d:%02d\n", ah, am);
+    } else {
+      Serial.println("Invalid time");
+    }
+  } else if (cmd == "STOP") {         // 울리는 소리만 끄기
+    ringing = false;
+    buzzOff();
+    Serial.println("Alarm Stopped");
+  } else if (cmd == "OFF") {          // 알람 설정 해제
+    ah = -1; am = -1;
+    ringing = false;
+    buzzOff();
+    Serial.println("Alarm Off");
+  }
+}
+
+void loop() {
+  handleSerial();
+
+  time_t now = time(nullptr);
+  struct tm* t = localtime(&now);
+  int h = t->tm_hour, m = t->tm_min, s = t->tm_sec;
+
+  // DHT: 2초마다, 실패하면 이전 값 유지
+  if (millis() - lastDht >= 2000) {
+    lastDht = millis();
+    float nt = dht.readTemperature();
+    float nh = dht.readHumidity();
+    if (!isnan(nt)) temp = nt;
+    if (!isnan(nh)) hum = nh;
+  }
+
+  // LCD: 초가 바뀔 때만 갱신
+  if (s != lastSec) {
+    lastSec = s;
+
+    char line1[17];
+    snprintf(line1, sizeof(line1), "%02d:%02d:%02d %s",
+             h, m, s, (ah >= 0) ? "AL ON " : "AL OFF");
+    lcd.setCursor(0, 0);
+    lcd.print(line1);
+
+    char line2[17];
+    if (isnan(temp) || isnan(hum)) {
+      snprintf(line2, sizeof(line2), "T:--C H:--%%    ");
+    } else {
+      snprintf(line2, sizeof(line2), "T:%2.0fC H:%2.0f%%    ", temp, hum);
+    }
+    lcd.setCursor(0, 1);
+    lcd.print(line2);
+
+    Serial.printf("%02d:%02d:%02d  T:%.1f H:%.1f\n", h, m, s, temp, hum);
+  }
+
+  // 알람 시작
+  if (ah >= 0 && h == ah && m == am) {
+    if (!alarmPlayed) {
+      alarmPlayed = true;
+      ringing = true;
+      ringStart = millis();
+      Serial.println("ALARM ON");
+    }
+  } else {
+    alarmPlayed = false;
+  }
+
+  // 알람 울리는 동안: 삐-삐- 패턴 (0.3초 간격)
+  if (ringing) {
+    if (millis() - ringStart > RING_MAX) {
+      ringing = false;
+      buzzOff();
+    } else if ((millis() / 300) % 2 == 0) {
+      buzzOn();
+    } else {
+      buzzOff();
+    }
+  }
+}

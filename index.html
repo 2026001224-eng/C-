@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>스마트 시계</title>
+<style>
+:root{--bg:#f2f4f8;--card:#fff;--text:#1b1f27;--sub:#6b7280;--accent:#2f6df6;--danger:#e5484d;--line:#e3e6ec}
+@media (prefers-color-scheme:dark){:root{--bg:#10131a;--card:#1a1f2b;--text:#eef1f6;--sub:#98a1b3;--accent:#5b8cff;--danger:#ff6369;--line:#2a3142}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font-family:system-ui,-apple-system,"Malgun Gothic",sans-serif;padding:16px}
+.wrap{max-width:440px;margin:0 auto}
+[hidden]{display:none!important}
+.card{background:var(--card);border-radius:18px;padding:20px;margin-bottom:14px;box-shadow:0 1px 3px rgba(0,0,0,.08)}
+.head{display:flex;justify-content:space-between;align-items:center;color:var(--sub);font-size:14px}
+.dot{width:10px;height:10px;border-radius:50%;background:#999;display:inline-block;margin-right:6px}
+.dot.ok{background:#2fb344}.dot.bad{background:var(--danger)}
+#clock{font-size:54px;font-weight:700;text-align:center;letter-spacing:1px;font-variant-numeric:tabular-nums;margin:10px 0 4px}
+.row{display:flex;gap:12px}
+.box{flex:1;text-align:center;border:1px solid var(--line);border-radius:14px;padding:14px 8px}
+.box b{display:block;font-size:30px;font-variant-numeric:tabular-nums}
+.box span{color:var(--sub);font-size:13px}
+h2{margin:0 0 12px;font-size:16px}
+input[type=time],input[type=text]{width:100%;font-size:28px;padding:10px;border:1px solid var(--line);border-radius:12px;background:var(--bg);color:var(--text);text-align:center}
+input[type=text]{font-size:17px}
+button{width:100%;font-size:17px;padding:14px;border:0;border-radius:12px;margin-top:10px;font-weight:600;cursor:pointer;background:var(--accent);color:#fff}
+button:disabled{opacity:.45;cursor:not-allowed}
+button.sec{background:transparent;color:var(--text);border:1px solid var(--line)}
+button.dng{background:var(--danger)}
+.state{text-align:center;color:var(--sub);margin:4px 0 12px}
+.state strong{color:var(--text)}
+#ring{background:var(--danger);color:#fff;text-align:center;font-weight:700;padding:14px;border-radius:14px;margin-bottom:14px}
+#msg{text-align:center;color:var(--sub);font-size:13px;min-height:18px;margin-top:8px}
+.link{background:none;border:0;color:var(--sub);font-size:13px;font-weight:400;text-decoration:underline;width:auto;padding:4px;margin:8px auto 0;display:block}
+p.note{color:var(--sub);font-size:14px;line-height:1.5;margin:0 0 12px}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <div id="setup" class="card" hidden>
+    <h2>시계 연결하기</h2>
+    <p class="note">시계 코드(<code>clock_cloud.ino</code>)의 <code>CLOCK_ID</code> 값을 입력하세요. 한 번 입력하면 이 브라우저에 저장돼요.</p>
+    <input type="text" id="idInput" placeholder="clock-xxxxxxxxxxxxxxxx" autocomplete="off" autocapitalize="off" spellcheck="false">
+    <button id="btnConnect">연결</button>
+    <div id="setupMsg"></div>
+  </div>
+
+  <div id="app" hidden>
+    <div id="ring" hidden>⏰ 알람이 울리고 있어요</div>
+    <div class="card">
+      <div class="head"><span><i id="dot" class="dot"></i><span id="status">연결 중…</span></span><span>서울 시각</span></div>
+      <div id="clock">--:--:--</div>
+      <div class="row" style="margin-top:14px">
+        <div class="box"><b id="temp">--</b><span>온도 (°C)</span></div>
+        <div class="box"><b id="hum">--</b><span>습도 (%)</span></div>
+      </div>
+    </div>
+    <div class="card">
+      <h2>알람</h2>
+      <div class="state">현재 설정: <strong id="alarmState">없음</strong></div>
+      <input type="time" id="alarmTime" value="07:00">
+      <button id="btnSet" disabled>알람 설정</button>
+      <button id="btnStop" class="dng" disabled>울리는 소리 끄기</button>
+      <button id="btnOff" class="sec" disabled>알람 해제</button>
+      <div id="msg"></div>
+    </div>
+  </div>
+
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const BROKER = 'wss://broker.hivemq.com:8884/mqtt';
+const ID_RE = /^[A-Za-z0-9_-]{6,64}$/;
+
+function store(k, v){ try{ if(v === null) localStorage.removeItem(k); else localStorage.setItem(k, v); }catch(e){} }
+function load(k){ try{ return localStorage.getItem(k); }catch(e){ return null; } }
+
+const DEFAULT_ID = 'clock-c6176282c42835e3';   // clock_cloud.ino의 CLOCK_ID와 같아야 함
+let id = (decodeURIComponent(location.hash.slice(1)) || load('clockId') || DEFAULT_ID).trim();
+let client = null, brokerOk = false, deviceOnline = false, state = null, inited = false;
+
+function say(t){ $('msg').textContent = t; setTimeout(() => { if($('msg').textContent === t) $('msg').textContent = ''; }, 3000); }
+
+// 서울 시각 (브라우저 시간대와 무관)
+const fmt = new Intl.DateTimeFormat('ko-KR', {timeZone:'Asia/Seoul', hour:'2-digit', minute:'2-digit', second:'2-digit', hourCycle:'h23'});
+function tick(){ $('clock').textContent = fmt.format(new Date()); }
+setInterval(tick, 500); tick();
+
+function render(){
+  let cls = 'bad', txt = '서버 연결 중…';
+  if(brokerOk && deviceOnline){ cls = 'ok'; txt = '시계 온라인'; }
+  else if(brokerOk){ txt = '시계 오프라인'; }
+  $('dot').className = 'dot ' + cls;
+  $('status').textContent = txt;
+  const can = brokerOk && deviceOnline;
+  ['btnSet','btnStop','btnOff'].forEach(b => $(b).disabled = !can);
+  if(state){
+    $('temp').textContent = state.temp == null ? '--' : Number(state.temp).toFixed(1);
+    $('hum').textContent = state.hum == null ? '--' : Math.round(state.hum);
+    $('alarmState').textContent = state.alarm || '없음';
+    $('ring').hidden = !(state.ringing && deviceOnline);
+    if(!inited){ if(state.alarm) $('alarmTime').value = state.alarm; inited = true; }
+  }
+}
+
+function send(cmd, okText){
+  if(!client || !client.connected || !deviceOnline){ say('시계가 오프라인이에요'); return; }
+  client.publish(id + '/cmd', cmd, err => say(err ? '전송 실패' : okText));
+}
+
+function start(){
+  $('setup').hidden = true;
+  $('app').hidden = false;
+  if(typeof mqtt === 'undefined'){ $('status').textContent = '라이브러리를 불러오지 못했어요'; return; }
+  client = mqtt.connect(BROKER, {clientId:'web-' + Math.random().toString(16).slice(2, 10), reconnectPeriod:3000, connectTimeout:8000});
+  client.on('connect', () => { brokerOk = true; client.subscribe([id + '/state', id + '/online']); render(); });
+  client.on('close', () => { brokerOk = false; deviceOnline = false; render(); });
+  client.on('message', (topic, payload) => {
+    const s = payload.toString();
+    if(topic === id + '/online') deviceOnline = (s === 'online');
+    else if(topic === id + '/state'){ try{ state = JSON.parse(s); }catch(e){} }
+    render();
+  });
+}
+
+$('btnSet').onclick = () => {
+  const v = $('alarmTime').value;
+  if(!v){ say('시간을 선택하세요'); return; }
+  const [h, m] = v.split(':').map(Number);
+  send('ALARM ' + h + ':' + m, '알람을 ' + v + '로 설정했어요');
+};
+$('btnStop').onclick = () => send('STOP', '소리를 껐어요');
+$('btnOff').onclick = () => send('OFF', '알람을 해제했어요');
+$('btnConnect').onclick = () => {
+  const v = $('idInput').value.trim();
+  if(!ID_RE.test(v)){ $('setupMsg').textContent = '영문, 숫자, - _ 만 6자 이상 입력하세요'; return; }
+  id = v; store('clockId', id); start();
+};
+
+if(ID_RE.test(id)){ store('clockId', id); start(); }
+else { $('setup').hidden = false; }
+</script>
+</body>
+</html>
